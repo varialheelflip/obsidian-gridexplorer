@@ -193,6 +193,7 @@ export class GridView extends ItemView {
     baseShowNoteInGrid: boolean = false; // 基礎在網格中顯示筆記（不受資料夾臨時覆蓋影響）
     showNoteInGridState: boolean = false; // 目前實際使用的在網格中顯示筆記狀態（可能被資料夾 metadata 臨時覆蓋）
     renderToken: number = 0; // 用於取消尚未完成之批次排程的遞增令牌
+    private cardPreviewLoadVersion: number = 0; // 用於避免卡片預覽的非同步讀取覆蓋較新內容
     isShowingNote: boolean = false; // 是否正在顯示筆記
     noteViewContainer: HTMLElement | null = null; // 筆記檢視容器
     previewedFile: TFile | null = null; // 目前在網格內預覽顯示的筆記檔案（供其他 GridView 的反向連結/外部連結模式跟蹤）
@@ -766,13 +767,16 @@ export class GridView extends ItemView {
         });
         this.eventCleanupFunctions = [];
 
-        // 清理檔案監聽器（FileWatcher 的事件監聽器會在插件卸載時自動清理）
+        // 清理檔案監聽器
+        this.fileWatcher?.dispose();
 
         super.onunload();
     }
 
     // 渲染網格
-    async render() {
+    async render(preserveScroll: boolean = false) {
+        const oldContentEl = this.containerEl.querySelector('.ge-view-content');
+        const savedScrollTop = preserveScroll ? (oldContentEl?.scrollTop ?? 0) : 0;
 
         // 保存選中項目的檔案路徑（如果有）
         let selectedFilePath: string | null = null;
@@ -849,7 +853,26 @@ export class GridView extends ItemView {
             }
         }
 
+        if (savedScrollTop > 0) {
+            this.restoreGridScrollTop(savedScrollTop);
+        }
+
         // new Notice('GridExplorer: ' + this.sourceMode + ' ' + this.sourcePath);
+    }
+
+    // 渲染重建後還原捲動位置；批次載入時高度可能不足，逐幀重試直到達到目標位置
+    private restoreGridScrollTop(targetScrollTop: number): void {
+        let attempts = 0;
+        const apply = (): void => {
+            const contentEl = this.containerEl.querySelector('.ge-view-content');
+            if (!contentEl || !contentEl.isConnected) return;
+            contentEl.scrollTop = targetScrollTop;
+            if (contentEl.scrollTop < targetScrollTop - 1 && attempts < 60) {
+                attempts++;
+                window.requestAnimationFrame(apply);
+            }
+        };
+        apply();
     }
 
     // 渲染檔名篩選框
@@ -1179,428 +1202,11 @@ export class GridView extends ItemView {
 
         // 創建 Intersection Observer
         const observer = new IntersectionObserver((entries, observer) => {
-            const loadEntry = async (entry: IntersectionObserverEntry) => {
-                if (entry.isIntersecting) {
-                    const fileEl = entry.target as HTMLElement;
-                    const filePath = fileEl.dataset.filePath;
-                    if (!filePath) return;
-
-                    const file = this.app.vault.getAbstractFileByPath(filePath);
-                    if (!(file instanceof TFile)) return;
-
-                    // 載入預覽內容
-                    let imageUrl: string | null = '';
-                    const contentArea = fileEl.querySelector('.ge-content-area') as Element;
-                    if (!contentArea.hasAttribute('data-loaded')) {
-                        // 根據檔案類型處理
-                        if (file.extension === 'md') {
-                            let summaryLength = this.plugin.settings.summaryLength;
-                            if (summaryLength < 50) {
-                                summaryLength = 100;
-                                this.plugin.settings.summaryLength = 100;
-                                void this.plugin.saveSettings();
-                            }
-
-                            // Markdown 檔案顯示內容預覽
-                            const content = await this.app.vault.cachedRead(file);
-                            const frontMatterInfo = getFrontMatterInfo(content);
-                            let metadata: FrontMatterCache | undefined = undefined;
-                            if (frontMatterInfo.exists) {
-                                metadata = this.app.metadataCache.getFileCache(file)?.frontmatter;
-                            }
-
-                            let pEl: HTMLElement | null = null;
-                            if (!this.minMode) {
-                                let summaryField = this.plugin.settings.noteSummaryField || 'summary';
-                                let summaryValue = formatFrontmatterValue(getFrontmatterValue(metadata, summaryField));
-                                if (this.sourceMode.startsWith('custom-')) {
-                                    // 自訂模式下，使用自訂的 fields 來顯示摘要
-                                    const mode = this.plugin.settings.customModes.find(m => m.internalName === this.sourceMode);
-                                    if (mode) {
-                                        let fields = mode?.fields || '';
-                                        // 當有選到子選項 (index >= 0) 而且 options 陣列確實存在
-                                        if (this.customOptionIndex >= 0 &&
-                                            mode.options &&
-                                            this.customOptionIndex < mode.options.length) {
-                                            const option = mode.options[this.customOptionIndex];
-                                            fields = option.fields || '';
-                                        }
-
-                                        // 如果 fields 不為空，則使用它來顯示摘要
-                                        if (fields) {
-                                            const fieldList = fields.split(',').map(f => f.trim()).filter(Boolean);
-                                            const fieldValues: string[] = [];
-
-                                            // 收集所有欄位值，並處理別名（"原始欄位|別名"）
-                                            fieldList.forEach(fieldEntry => {
-                                                const raw = fieldEntry.trim();
-                                                // 處理 alias
-                                                const aliasIdx = raw.lastIndexOf('|');
-                                                let fieldKey: string;
-                                                let labelName: string;
-                                                if (aliasIdx !== -1) {
-                                                    fieldKey = raw.substring(0, aliasIdx).trim();
-                                                    labelName = raw.substring(aliasIdx + 1).trim() || fieldKey;
-                                                } else {
-                                                    fieldKey = raw;
-                                                    labelName = fieldKey;
-                                                }
-
-                                                const rawValue = getFrontmatterValue(metadata, fieldKey);
-                                                if (rawValue !== undefined && rawValue !== '' && rawValue !== null) {
-                                                    const value = formatFrontmatterValue(rawValue);
-                                                    fieldValues.push(`${labelName}: ${value}`);
-                                                }
-                                            });
-
-                                            // 如果有找到任何欄位值，則組合起來
-                                            if (fieldValues.length > 0) {
-                                                summaryValue = fieldValues.join('\n');
-                                            }
-                                        }
-                                    }
-                                }
-                                if (summaryValue) {
-                                    if (!this.sourceMode.startsWith('custom-')) {
-                                        // Frontmatter 有設定摘要值
-                                        pEl = contentArea.createEl('p', { text: summaryValue.trim() });
-                                    } else {
-                                        // custom mode 有設定顯示欄位值
-                                        pEl = contentArea.createEl('p', { text: summaryValue.trim(), cls: 'ge-content-area-p-field' });
-                                    }
-                                } else {
-                                    // Frontmatter 沒有設定摘要值，則使用內文
-                                    let contentWithoutFrontmatter = '';
-                                    if (summaryLength < 500) {
-                                        contentWithoutFrontmatter = content.substring(frontMatterInfo.contentStart).slice(0, 500);
-                                    } else {
-                                        contentWithoutFrontmatter = content.substring(frontMatterInfo.contentStart).slice(0, summaryLength + summaryLength);
-                                    }
-
-                                    let contentWithoutMediaLinks = '';
-
-                                    if (this.plugin.settings.showCodeBlocksInSummary) {
-                                        contentWithoutMediaLinks = contentWithoutFrontmatter;
-                                    } else {
-                                        // 刪除 code block
-                                        contentWithoutMediaLinks = contentWithoutFrontmatter
-                                            .replace(/```[\s\S]*?```\n/g, '')
-                                            .replace(/```[\s\S]*$/, '');
-                                    }
-                                    // 刪除註解及連結
-                                    contentWithoutMediaLinks = contentWithoutMediaLinks
-                                        .replace(/<!--[\s\S]*?-->/g, '')
-                                        .replace(/(?:!?\[([^\]]*)\]\(([^)]+)\))|(?:!?\[\[([^\]]+)\]\])/g, (_match: string, p1?: string, p2?: string, p3?: string) => {
-                                            if (p3) {
-                                                // WikiLink
-                                                const wikiLinkParts = p3.split('|');
-                                                const linkTarget = wikiLinkParts[0];
-                                                const linkText = wikiLinkParts.length > 1 ? wikiLinkParts.slice(1).join('|') : p3;
-                                                const extension = linkTarget.split('.').pop()?.toLowerCase() || '';
-                                                return (IMAGE_EXTENSIONS.has(extension) || VIDEO_EXTENSIONS.has(extension)) ? '' : linkText;
-                                            }
-
-                                            // Standard Markdown link/image
-                                            const linkText = p1 || '';
-                                            const linkTarget = (p2 || '').split('?')[0];
-                                            const extension = linkTarget.split('.').pop()?.toLowerCase() || '';
-                                            return (IMAGE_EXTENSIONS.has(extension) || VIDEO_EXTENSIONS.has(extension)) ? '' : linkText;
-                                        });
-
-                                    //把開頭的標題整行刪除
-                                    if (contentWithoutMediaLinks.startsWith('# ') || contentWithoutMediaLinks.startsWith('## ') || contentWithoutMediaLinks.startsWith('### ')) {
-                                        contentWithoutMediaLinks = contentWithoutMediaLinks.split('\n').slice(1).join('\n');
-                                    }
-
-                                    if (!this.plugin.settings.showCodeBlocksInSummary) {
-                                        // 不刪除code block的情況下，包含這些特殊符號
-                                        contentWithoutMediaLinks = contentWithoutMediaLinks.replace(/[>|\-#*]/g, '').trim();
-                                    }
-
-                                    // 只取前 summaryLength 個字符作為預覽
-                                    const preview = contentWithoutMediaLinks.slice(0, summaryLength) + (contentWithoutMediaLinks.length > summaryLength ? '...' : '');
-
-                                    // 創建預覽內容
-                                    pEl = contentArea.createEl('p', { text: preview.trim() });
-                                }
-                            }
-
-                            //將預覽文字設定到標題的 title 屬性中
-                            const titleEl = fileEl.querySelector('.ge-title');
-                            if (titleEl) {
-                                setTooltip(contentArea as HTMLElement, `${titleEl.textContent}`)
-                            }
-
-                            if (frontMatterInfo.exists) {
-                                const colorValue = getFrontmatterValue(metadata, 'color');
-                                if (colorValue) {
-                                    // 檢查是否為 HEX 色值
-                                    if (typeof colorValue === 'string' && isHexColor(colorValue)) {
-                                        // 使用自訂 CSS 變數來設置 HEX 顏色
-                                        fileEl.addClass('ge-note-color-custom');
-                                        fileEl.setCssProps({
-                                            '--ge-note-color-bg': hexToRgba(colorValue, 0.2),
-                                            '--ge-note-color-border': hexToRgba(colorValue, 0.5),
-                                        });
-
-                                        // 設置預覽內容文字顏色
-                                        if (pEl) {
-                                            pEl.addClass('ge-note-color-custom-text');
-                                            pEl.setCssProps({
-                                                '--ge-note-color-text': hexToRgba(colorValue, 0.7),
-                                            });
-                                        }
-                                    } else if (typeof colorValue === 'string') {
-                                        // 使用預設的 CSS 類別來設置顏色
-                                        fileEl.addClass(`ge-note-color-${colorValue}`);
-
-                                        // 設置預覽內容文字顏色
-                                        if (pEl) {
-                                            pEl.addClass(`ge-note-color-${colorValue}-text`);
-                                        }
-                                    }
-                                }
-                                const titleField = this.plugin.settings.noteTitleField || 'title';
-                                const titleValue = formatFrontmatterValue(getFrontmatterValue(metadata, titleField));
-                                if (titleValue) {
-                                    // 將標題文字設為 frontmatter 的 title
-                                    if (titleEl) {
-                                        titleEl.textContent = titleValue;
-                                    }
-                                }
-
-                                const displayValue = getFrontmatterValue(metadata, 'display');
-                                if (displayValue === 'minimized') {
-                                    // 移除已建立的預覽段落
-                                    if (pEl) {
-                                        pEl.remove();
-                                    }
-                                    // 移除圖片區域（若已存在）
-                                    const imageAreaEl = fileEl.querySelector('.ge-image-area');
-                                    if (imageAreaEl) {
-                                        imageAreaEl.remove();
-                                    }
-                                    fileEl.addClass('ge-grid-item-full-height');
-                                } else if (displayValue === 'hidden') {
-                                    // 為隱藏的筆記添加特殊樣式類別
-                                    fileEl.addClass('ge-note-hidden');
-                                }
-
-                                // 如果 frontmatter 同時存在 type 與非空的 redirect（視為捷徑檔），將圖示設為 shuffle
-                                const redirectType = getFrontmatterValue(metadata, 'type');
-                                const redirectPath = getFrontmatterValue(metadata, 'redirect');
-                                if (redirectType && typeof redirectPath === 'string' && redirectPath.trim() !== '') {
-                                    const iconContainer = fileEl.querySelector('.ge-icon-container');
-                                    if (iconContainer) {
-                                        setIcon(iconContainer as HTMLElement, 'shuffle');
-                                    }
-                                }
-                            }
-
-                            imageUrl = await findFirstImageInNote(this.app, content);
-                        } else {
-                            // 其他檔案顯示副檔名
-                            if (!this.minMode) {
-                                const extension = file.extension.toLowerCase();
-                                const pEl = contentArea.createEl('p', { cls: 'ge-non-doc-preview' });
-                                const iconSpan = pEl.createSpan({ cls: 'ge-non-doc-icon' });
-                                let iconName = 'file';
-                                if (isImageFile(file)) {
-                                    iconName = 'image';
-                                    iconSpan.addClass('ge-img');
-                                } else if (isVideoFile(file)) {
-                                    iconName = 'play-circle';
-                                    iconSpan.addClass('ge-video');
-                                } else if (isAudioFile(file)) {
-                                    iconName = 'music';
-                                    iconSpan.addClass('ge-audio');
-                                } else if (extension === 'pdf') {
-                                    iconName = 'paperclip';
-                                    iconSpan.addClass('ge-pdf');
-                                } else if (extension === 'canvas') {
-                                    iconName = 'layout-dashboard';
-                                    iconSpan.addClass('ge-canvas');
-                                } else if (extension === 'base') {
-                                    iconName = 'layout-list';
-                                    iconSpan.addClass('ge-base');
-                                } else if (extension === 'zip') {
-                                    iconName = 'folder-archive';
-                                    iconSpan.addClass('ge-zip');
-                                }
-                                setIcon(iconSpan, iconName);
-                                pEl.createSpan({ text: file.extension.toUpperCase() });
-                            }
-
-                            setTooltip(fileEl, `${file.name}`, { delay: 2000 })
-                        }
-
-                        // 顯示標籤（僅限 Markdown 檔案）
-                        if (file.extension === 'md' && this.showNoteTags && !this.minMode) {
-                            const fileCache = this.app.metadataCache.getFileCache(file);
-                            const displaySetting = getFrontmatterValue(fileCache?.frontmatter, 'display');
-
-                            // 如果筆記是最小化就直接跳過標籤邏輯
-                            if (displaySetting !== 'minimized') {
-
-                                const allTags = new Set<string>();
-
-                                // 從 frontmatter 獲取標籤
-                                const frontmatterTags = getFrontmatterValue(fileCache?.frontmatter, 'tags');
-
-                                // 處理不同的標籤格式
-                                if (typeof frontmatterTags === 'string') {
-                                    // 如果是字符串，按逗號或空格分割
-                                    frontmatterTags.split(/[,\s]+/).filter(tag => tag.trim() !== '')
-                                        .forEach(tag => allTags.add(tag));
-                                } else if (Array.isArray(frontmatterTags)) {
-                                    frontmatterTags.forEach(tag => {
-                                        // 處理陣列中的每個標籤，可能是字符串或包含空格的字符串
-                                        if (typeof tag === 'string') {
-                                            // 檢查標籤是否包含空格（可能是未被正確分割的多個標籤）
-                                            if (tag.includes(' ')) {
-                                                // 按空格分割並添加每個子標籤
-                                                tag.split(/\s+/).filter(subTag => subTag.trim() !== '')
-                                                    .forEach(subTag => allTags.add(subTag));
-                                            } else {
-                                                allTags.add(tag);
-                                            }
-                                        }
-                                    });
-                                }
-
-                                // 從檔案 cache 中獲取內文標籤
-                                const cacheTags = fileCache?.tags || [];
-                                cacheTags.forEach(tagObj => {
-                                    const tag = tagObj.tag.startsWith('#') ? tagObj.tag.substring(1) : tagObj.tag;
-                                    allTags.add(tag);
-                                });
-
-                                if (allTags.size > 0) {
-                                    // 創建標籤容器
-                                    const tagsContainer = contentArea.createDiv('ge-tags-container');
-
-                                    // 取得所有標籤
-                                    const displayTags = Array.from(allTags);
-
-                                    displayTags.forEach(tag => {
-                                        const tagEl = tagsContainer.createSpan({
-                                            cls: 'ge-tag',
-                                            text: tag.startsWith('#') ? tag : `#${tag}`
-                                        });
-
-                                        //添加右鍵選單事件，點擊後開啟選單，點擊選單中的選項後追加標籤到搜尋關鍵字內並重新渲染
-                                        tagEl.addEventListener('contextmenu', (e) => {
-                                            e.preventDefault();
-                                            e.stopPropagation();
-                                            const tagText = tag.startsWith('#') ? tag : `#${tag}`;
-                                            const menu = new Menu();
-                                            //添加加入搜尋選項
-                                            if (!this.searchQuery.includes(tagText)) {
-                                                menu.addItem(item => item
-                                                    .setTitle(t('add_tag_to_search'))
-                                                    .setIcon('circle-plus')
-                                                    .onClick(() => {
-                                                        const searchQuery = this.searchQuery + ` ${tagText}`;
-                                                        void this.setSource('', '', true, searchQuery);
-                                                        return false;
-                                                    })
-                                                );
-                                            }
-                                            // 添加刪除標籤選項
-                                            if (this.searchQuery.includes(tagText)) {
-                                                menu.addItem(item => item
-                                                    .setTitle(t('remove_tag_from_search'))
-                                                    .setIcon('circle-minus')
-                                                    .onClick(() => {
-                                                        const searchQuery = this.searchQuery.replace(tagText, '');
-                                                        void this.setSource('', '', true, searchQuery);
-                                                        return false;
-                                                    })
-                                                );
-                                            }
-                                            menu.showAtPosition({
-                                                x: e.clientX,
-                                                y: e.clientY
-                                            });
-                                        });
-
-                                        // 添加點擊事件，點擊後設置搜尋關鍵字並重新渲染
-                                        tagEl.addEventListener('click', (e) => {
-                                            e.preventDefault();
-                                            e.stopPropagation(); // 防止事件冒泡到卡片
-                                            const tagText = tag.startsWith('#') ? tag : `#${tag}`;
-                                            if (this.searchQuery !== tagText) {
-                                                void this.setSource('', '', true, tagText);
-                                            }
-                                            return false;
-                                        });
-                                    });
-                                }
-                            }
-                        }
-
-                        contentArea.setAttribute('data-loaded', 'true');
-                    }
-
-                    // 載入圖片預覽
-                    if (!this.minMode) {
-                        const imageArea = fileEl.querySelector('.ge-image-area');
-                        if (imageArea && !imageArea.hasAttribute('data-loaded')) {
-                            // 根據檔案類型處理
-                            if (isImageFile(file)) {
-                                // 直接顯示圖片
-                                const img = imageArea.createEl('img');
-                                img.src = this.app.vault.getResourcePath(file);
-                                img.draggable = false;
-                                imageArea.setAttribute('data-loaded', 'true');
-                            } else if (isVideoFile(file)) {
-                                // 根據設定決定是否顯示影片縮圖
-                                if (this.plugin.settings.showVideoThumbnails) {
-                                    // 顯示影片縮圖
-                                    const video = imageArea.createEl('video');
-                                    video.src = this.app.vault.getResourcePath(file);
-                                } else {
-                                    // 顯示播放圖示
-                                    const videoThumb = imageArea.createDiv('ge-video-thumbnail');
-                                    setIcon(videoThumb, 'play-circle');
-                                }
-                                imageArea.setAttribute('data-loaded', 'true');
-                            } else if (file.extension === 'md') {
-                                // Markdown 檔案尋找內部圖片
-                                if (imageUrl) {
-                                    const img = imageArea.createEl('img');
-                                    img.referrerPolicy = 'no-referrer';
-                                    img.src = imageUrl;
-                                    img.draggable = false;
-                                    imageArea.setAttribute('data-loaded', 'true');
-                                } else {
-                                    // 如果沒有圖片，移除圖片區域
-                                    imageArea.remove();
-                                }
-                            } else if (file.extension.toLowerCase() === 'zip') {
-                                const zipImgUrl = await getFirstImageFromZip(this.app, file);
-                                if (zipImgUrl) {
-                                    const img = imageArea.createEl('img');
-                                    img.src = zipImgUrl;
-                                    img.draggable = false;
-                                    imageArea.setAttribute('data-loaded', 'true');
-                                } else {
-                                    imageArea.remove();
-                                }
-                            } else {
-                                // 其他檔案類型，移除圖片區域
-                                imageArea.remove();
-                            }
-                        }
-                    }
-
-                    // 一旦載入完成，就不需要再觀察這個元素
-                    observer.unobserve(fileEl);
-                }
-            };
-
             entries.forEach(entry => {
-                void loadEntry(entry);
+                if (!entry.isIntersecting) return;
+                const fileEl = entry.target as HTMLElement;
+                observer.unobserve(fileEl);
+                void this.loadCardPreview(fileEl);
             });
         }, {
             root: container,
@@ -1725,6 +1331,474 @@ export class GridView extends ItemView {
 
         if (this.plugin.statusBarItem) {
             this.plugin.statusBarItem.setText(`${files.length} ${t('files')}`);
+        }
+    }
+
+    // 檔案內容變更後局部刷新單張卡片的預覽（不影響捲動位置與選取狀態）
+    public refreshCardPreview(filePath: string): void {
+        const fileEl = this.gridItems.find(el => el.dataset.filePath === filePath);
+        if (!fileEl || !fileEl.isConnected) return;
+
+        const contentArea = fileEl.querySelector('.ge-content-area');
+        if (!contentArea) return;
+
+        // 清除上次產生的預覽內容，保留標題容器
+        contentArea.querySelectorAll(':scope > p, :scope > .ge-tags-container').forEach(el => el.remove());
+        contentArea.removeAttribute('data-loaded');
+
+        // 還原先前依 frontmatter 加上的樣式
+        fileEl.removeClass('ge-note-color-custom');
+        fileEl.removeClass('ge-note-hidden');
+        fileEl.removeClass('ge-grid-item-full-height');
+        ['red', 'orange', 'yellow', 'green', 'cyan', 'blue', 'purple', 'pink'].forEach(color => {
+            fileEl.removeClass(`ge-note-color-${color}`);
+        });
+        fileEl.style.removeProperty('--ge-note-color-bg');
+        fileEl.style.removeProperty('--ge-note-color-border');
+
+        const file = this.app.vault.getAbstractFileByPath(filePath);
+        if (!(file instanceof TFile)) return;
+
+        const titleEl = fileEl.querySelector('.ge-title');
+        if (titleEl) {
+            const shouldShowExtension = this.minMode && file.extension.toLowerCase() !== 'md';
+            titleEl.textContent = shouldShowExtension ? `${file.basename}.${file.extension}` : file.basename;
+        }
+
+        // 沒有首圖時上一次載入可能已移除圖片區域，需要補回
+        if (!this.minMode && !fileEl.querySelector('.ge-image-area')) {
+            const imageArea = fileEl.createDiv({ cls: 'ge-image-area' });
+            contentArea.insertAdjacentElement('afterend', imageArea);
+        }
+        const imageArea = fileEl.querySelector('.ge-image-area');
+        if (imageArea) {
+            imageArea.empty();
+            imageArea.removeAttribute('data-loaded');
+        }
+
+        void this.loadCardPreview(fileEl);
+    }
+
+    // 載入單張卡片的預覽內容（IntersectionObserver 與檔案修改後的局部刷新共用）
+    private async loadCardPreview(fileEl: HTMLElement): Promise<void> {
+    const filePath = fileEl.dataset.filePath;
+    if (!filePath) return;
+
+    const file = this.app.vault.getAbstractFileByPath(filePath);
+    if (!(file instanceof TFile)) return;
+
+    // 以版本號避免較慢的舊讀取覆蓋較新的內容
+    const loadVersion = String(++this.cardPreviewLoadVersion);
+    fileEl.dataset.previewLoadVersion = loadVersion;
+
+        // 載入預覽內容
+        let imageUrl: string | null = '';
+        const contentArea = fileEl.querySelector('.ge-content-area') as Element;
+        if (!contentArea.hasAttribute('data-loaded')) {
+            // 根據檔案類型處理
+            if (file.extension === 'md') {
+                let summaryLength = this.plugin.settings.summaryLength;
+                if (summaryLength < 50) {
+                    summaryLength = 100;
+                    this.plugin.settings.summaryLength = 100;
+                    void this.plugin.saveSettings();
+                }
+
+                // Markdown 檔案顯示內容預覽
+                const content = await this.app.vault.cachedRead(file);
+                if (fileEl.dataset.previewLoadVersion !== loadVersion) return;
+                const frontMatterInfo = getFrontMatterInfo(content);
+                let metadata: FrontMatterCache | undefined = undefined;
+                if (frontMatterInfo.exists) {
+                    metadata = this.app.metadataCache.getFileCache(file)?.frontmatter;
+                }
+
+                let pEl: HTMLElement | null = null;
+                if (!this.minMode) {
+                    let summaryField = this.plugin.settings.noteSummaryField || 'summary';
+                    let summaryValue = formatFrontmatterValue(getFrontmatterValue(metadata, summaryField));
+                    if (this.sourceMode.startsWith('custom-')) {
+                        // 自訂模式下，使用自訂的 fields 來顯示摘要
+                        const mode = this.plugin.settings.customModes.find(m => m.internalName === this.sourceMode);
+                        if (mode) {
+                            let fields = mode?.fields || '';
+                            // 當有選到子選項 (index >= 0) 而且 options 陣列確實存在
+                            if (this.customOptionIndex >= 0 &&
+                                mode.options &&
+                                this.customOptionIndex < mode.options.length) {
+                                const option = mode.options[this.customOptionIndex];
+                                fields = option.fields || '';
+                            }
+
+                            // 如果 fields 不為空，則使用它來顯示摘要
+                            if (fields) {
+                                const fieldList = fields.split(',').map(f => f.trim()).filter(Boolean);
+                                const fieldValues: string[] = [];
+
+                                // 收集所有欄位值，並處理別名（"原始欄位|別名"）
+                                fieldList.forEach(fieldEntry => {
+                                    const raw = fieldEntry.trim();
+                                    // 處理 alias
+                                    const aliasIdx = raw.lastIndexOf('|');
+                                    let fieldKey: string;
+                                    let labelName: string;
+                                    if (aliasIdx !== -1) {
+                                        fieldKey = raw.substring(0, aliasIdx).trim();
+                                        labelName = raw.substring(aliasIdx + 1).trim() || fieldKey;
+                                    } else {
+                                        fieldKey = raw;
+                                        labelName = fieldKey;
+                                    }
+
+                                    const rawValue = getFrontmatterValue(metadata, fieldKey);
+                                    if (rawValue !== undefined && rawValue !== '' && rawValue !== null) {
+                                        const value = formatFrontmatterValue(rawValue);
+                                        fieldValues.push(`${labelName}: ${value}`);
+                                    }
+                                });
+
+                                // 如果有找到任何欄位值，則組合起來
+                                if (fieldValues.length > 0) {
+                                    summaryValue = fieldValues.join('\n');
+                                }
+                            }
+                        }
+                    }
+                    if (summaryValue) {
+                        if (!this.sourceMode.startsWith('custom-')) {
+                            // Frontmatter 有設定摘要值
+                            pEl = contentArea.createEl('p', { text: summaryValue.trim() });
+                        } else {
+                            // custom mode 有設定顯示欄位值
+                            pEl = contentArea.createEl('p', { text: summaryValue.trim(), cls: 'ge-content-area-p-field' });
+                        }
+                    } else {
+                        // Frontmatter 沒有設定摘要值，則使用內文
+                        let contentWithoutFrontmatter = '';
+                        if (summaryLength < 500) {
+                            contentWithoutFrontmatter = content.substring(frontMatterInfo.contentStart).slice(0, 500);
+                        } else {
+                            contentWithoutFrontmatter = content.substring(frontMatterInfo.contentStart).slice(0, summaryLength + summaryLength);
+                        }
+
+                        let contentWithoutMediaLinks = '';
+
+                        if (this.plugin.settings.showCodeBlocksInSummary) {
+                            contentWithoutMediaLinks = contentWithoutFrontmatter;
+                        } else {
+                            // 刪除 code block
+                            contentWithoutMediaLinks = contentWithoutFrontmatter
+                                .replace(/```[\s\S]*?```\n/g, '')
+                                .replace(/```[\s\S]*$/, '');
+                        }
+                        // 刪除註解及連結
+                        contentWithoutMediaLinks = contentWithoutMediaLinks
+                            .replace(/<!--[\s\S]*?-->/g, '')
+                            .replace(/(?:!?\[([^\]]*)\]\(([^)]+)\))|(?:!?\[\[([^\]]+)\]\])/g, (_match: string, p1?: string, p2?: string, p3?: string) => {
+                                if (p3) {
+                                    // WikiLink
+                                    const wikiLinkParts = p3.split('|');
+                                    const linkTarget = wikiLinkParts[0];
+                                    const linkText = wikiLinkParts.length > 1 ? wikiLinkParts.slice(1).join('|') : p3;
+                                    const extension = linkTarget.split('.').pop()?.toLowerCase() || '';
+                                    return (IMAGE_EXTENSIONS.has(extension) || VIDEO_EXTENSIONS.has(extension)) ? '' : linkText;
+                                }
+
+                                // Standard Markdown link/image
+                                const linkText = p1 || '';
+                                const linkTarget = (p2 || '').split('?')[0];
+                                const extension = linkTarget.split('.').pop()?.toLowerCase() || '';
+                                return (IMAGE_EXTENSIONS.has(extension) || VIDEO_EXTENSIONS.has(extension)) ? '' : linkText;
+                            });
+
+                        //把開頭的標題整行刪除
+                        if (contentWithoutMediaLinks.startsWith('# ') || contentWithoutMediaLinks.startsWith('## ') || contentWithoutMediaLinks.startsWith('### ')) {
+                            contentWithoutMediaLinks = contentWithoutMediaLinks.split('\n').slice(1).join('\n');
+                        }
+
+                        if (!this.plugin.settings.showCodeBlocksInSummary) {
+                            // 不刪除code block的情況下，包含這些特殊符號
+                            contentWithoutMediaLinks = contentWithoutMediaLinks.replace(/[>|\-#*]/g, '').trim();
+                        }
+
+                        // 只取前 summaryLength 個字符作為預覽
+                        const preview = contentWithoutMediaLinks.slice(0, summaryLength) + (contentWithoutMediaLinks.length > summaryLength ? '...' : '');
+
+                        // 創建預覽內容
+                        pEl = contentArea.createEl('p', { text: preview.trim() });
+                    }
+                }
+
+                //將預覽文字設定到標題的 title 屬性中
+                const titleEl = fileEl.querySelector('.ge-title');
+                if (titleEl) {
+                    setTooltip(contentArea as HTMLElement, `${titleEl.textContent}`)
+                }
+
+                if (frontMatterInfo.exists) {
+                    const colorValue = getFrontmatterValue(metadata, 'color');
+                    if (colorValue) {
+                        // 檢查是否為 HEX 色值
+                        if (typeof colorValue === 'string' && isHexColor(colorValue)) {
+                            // 使用自訂 CSS 變數來設置 HEX 顏色
+                            fileEl.addClass('ge-note-color-custom');
+                            fileEl.setCssProps({
+                                '--ge-note-color-bg': hexToRgba(colorValue, 0.2),
+                                '--ge-note-color-border': hexToRgba(colorValue, 0.5),
+                            });
+
+                            // 設置預覽內容文字顏色
+                            if (pEl) {
+                                pEl.addClass('ge-note-color-custom-text');
+                                pEl.setCssProps({
+                                    '--ge-note-color-text': hexToRgba(colorValue, 0.7),
+                                });
+                            }
+                        } else if (typeof colorValue === 'string') {
+                            // 使用預設的 CSS 類別來設置顏色
+                            fileEl.addClass(`ge-note-color-${colorValue}`);
+
+                            // 設置預覽內容文字顏色
+                            if (pEl) {
+                                pEl.addClass(`ge-note-color-${colorValue}-text`);
+                            }
+                        }
+                    }
+                    const titleField = this.plugin.settings.noteTitleField || 'title';
+                    const titleValue = formatFrontmatterValue(getFrontmatterValue(metadata, titleField));
+                    if (titleValue) {
+                        // 將標題文字設為 frontmatter 的 title
+                        if (titleEl) {
+                            titleEl.textContent = titleValue;
+                        }
+                    }
+
+                    const displayValue = getFrontmatterValue(metadata, 'display');
+                    if (displayValue === 'minimized') {
+                        // 移除已建立的預覽段落
+                        if (pEl) {
+                            pEl.remove();
+                        }
+                        // 移除圖片區域（若已存在）
+                        const imageAreaEl = fileEl.querySelector('.ge-image-area');
+                        if (imageAreaEl) {
+                            imageAreaEl.remove();
+                        }
+                        fileEl.addClass('ge-grid-item-full-height');
+                    } else if (displayValue === 'hidden') {
+                        // 為隱藏的筆記添加特殊樣式類別
+                        fileEl.addClass('ge-note-hidden');
+                    }
+
+                    // 如果 frontmatter 同時存在 type 與非空的 redirect（視為捷徑檔），將圖示設為 shuffle
+                    const redirectType = getFrontmatterValue(metadata, 'type');
+                    const redirectPath = getFrontmatterValue(metadata, 'redirect');
+                    if (redirectType && typeof redirectPath === 'string' && redirectPath.trim() !== '') {
+                        const iconContainer = fileEl.querySelector('.ge-icon-container');
+                        if (iconContainer) {
+                            setIcon(iconContainer as HTMLElement, 'shuffle');
+                        }
+                    }
+                }
+
+                const foundImageUrl = await findFirstImageInNote(this.app, content);
+                if (fileEl.dataset.previewLoadVersion !== loadVersion) return;
+                imageUrl = foundImageUrl;
+            } else {
+                // 其他檔案顯示副檔名
+                if (!this.minMode) {
+                    const extension = file.extension.toLowerCase();
+                    const pEl = contentArea.createEl('p', { cls: 'ge-non-doc-preview' });
+                    const iconSpan = pEl.createSpan({ cls: 'ge-non-doc-icon' });
+                    let iconName = 'file';
+                    if (isImageFile(file)) {
+                        iconName = 'image';
+                        iconSpan.addClass('ge-img');
+                    } else if (isVideoFile(file)) {
+                        iconName = 'play-circle';
+                        iconSpan.addClass('ge-video');
+                    } else if (isAudioFile(file)) {
+                        iconName = 'music';
+                        iconSpan.addClass('ge-audio');
+                    } else if (extension === 'pdf') {
+                        iconName = 'paperclip';
+                        iconSpan.addClass('ge-pdf');
+                    } else if (extension === 'canvas') {
+                        iconName = 'layout-dashboard';
+                        iconSpan.addClass('ge-canvas');
+                    } else if (extension === 'base') {
+                        iconName = 'layout-list';
+                        iconSpan.addClass('ge-base');
+                    } else if (extension === 'zip') {
+                        iconName = 'folder-archive';
+                        iconSpan.addClass('ge-zip');
+                    }
+                    setIcon(iconSpan, iconName);
+                    pEl.createSpan({ text: file.extension.toUpperCase() });
+                }
+
+                setTooltip(fileEl, `${file.name}`, { delay: 2000 })
+            }
+
+            // 顯示標籤（僅限 Markdown 檔案）
+            if (file.extension === 'md' && this.showNoteTags && !this.minMode) {
+                const fileCache = this.app.metadataCache.getFileCache(file);
+                const displaySetting = getFrontmatterValue(fileCache?.frontmatter, 'display');
+
+                // 如果筆記是最小化就直接跳過標籤邏輯
+                if (displaySetting !== 'minimized') {
+
+                    const allTags = new Set<string>();
+
+                    // 從 frontmatter 獲取標籤
+                    const frontmatterTags = getFrontmatterValue(fileCache?.frontmatter, 'tags');
+
+                    // 處理不同的標籤格式
+                    if (typeof frontmatterTags === 'string') {
+                        // 如果是字符串，按逗號或空格分割
+                        frontmatterTags.split(/[,\s]+/).filter(tag => tag.trim() !== '')
+                            .forEach(tag => allTags.add(tag));
+                    } else if (Array.isArray(frontmatterTags)) {
+                        frontmatterTags.forEach(tag => {
+                            // 處理陣列中的每個標籤，可能是字符串或包含空格的字符串
+                            if (typeof tag === 'string') {
+                                // 檢查標籤是否包含空格（可能是未被正確分割的多個標籤）
+                                if (tag.includes(' ')) {
+                                    // 按空格分割並添加每個子標籤
+                                    tag.split(/\s+/).filter(subTag => subTag.trim() !== '')
+                                        .forEach(subTag => allTags.add(subTag));
+                                } else {
+                                    allTags.add(tag);
+                                }
+                            }
+                        });
+                    }
+
+                    // 從檔案 cache 中獲取內文標籤
+                    const cacheTags = fileCache?.tags || [];
+                    cacheTags.forEach(tagObj => {
+                        const tag = tagObj.tag.startsWith('#') ? tagObj.tag.substring(1) : tagObj.tag;
+                        allTags.add(tag);
+                    });
+
+                    if (allTags.size > 0) {
+                        // 創建標籤容器
+                        const tagsContainer = contentArea.createDiv('ge-tags-container');
+
+                        // 取得所有標籤
+                        const displayTags = Array.from(allTags);
+
+                        displayTags.forEach(tag => {
+                            const tagEl = tagsContainer.createSpan({
+                                cls: 'ge-tag',
+                                text: tag.startsWith('#') ? tag : `#${tag}`
+                            });
+
+                            //添加右鍵選單事件，點擊後開啟選單，點擊選單中的選項後追加標籤到搜尋關鍵字內並重新渲染
+                            tagEl.addEventListener('contextmenu', (e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const tagText = tag.startsWith('#') ? tag : `#${tag}`;
+                                const menu = new Menu();
+                                //添加加入搜尋選項
+                                if (!this.searchQuery.includes(tagText)) {
+                                    menu.addItem(item => item
+                                        .setTitle(t('add_tag_to_search'))
+                                        .setIcon('circle-plus')
+                                        .onClick(() => {
+                                            const searchQuery = this.searchQuery + ` ${tagText}`;
+                                            void this.setSource('', '', true, searchQuery);
+                                            return false;
+                                        })
+                                    );
+                                }
+                                // 添加刪除標籤選項
+                                if (this.searchQuery.includes(tagText)) {
+                                    menu.addItem(item => item
+                                        .setTitle(t('remove_tag_from_search'))
+                                        .setIcon('circle-minus')
+                                        .onClick(() => {
+                                            const searchQuery = this.searchQuery.replace(tagText, '');
+                                            void this.setSource('', '', true, searchQuery);
+                                            return false;
+                                        })
+                                    );
+                                }
+                                menu.showAtPosition({
+                                    x: e.clientX,
+                                    y: e.clientY
+                                });
+                            });
+
+                            // 添加點擊事件，點擊後設置搜尋關鍵字並重新渲染
+                            tagEl.addEventListener('click', (e) => {
+                                e.preventDefault();
+                                e.stopPropagation(); // 防止事件冒泡到卡片
+                                const tagText = tag.startsWith('#') ? tag : `#${tag}`;
+                                if (this.searchQuery !== tagText) {
+                                    void this.setSource('', '', true, tagText);
+                                }
+                                return false;
+                            });
+                        });
+                    }
+                }
+            }
+
+            contentArea.setAttribute('data-loaded', 'true');
+        }
+
+        // 載入圖片預覽
+        if (!this.minMode) {
+            const imageArea = fileEl.querySelector('.ge-image-area');
+            if (imageArea && !imageArea.hasAttribute('data-loaded')) {
+                // 根據檔案類型處理
+                if (isImageFile(file)) {
+                    // 直接顯示圖片
+                    const img = imageArea.createEl('img');
+                    img.src = this.app.vault.getResourcePath(file);
+                    img.draggable = false;
+                    imageArea.setAttribute('data-loaded', 'true');
+                } else if (isVideoFile(file)) {
+                    // 根據設定決定是否顯示影片縮圖
+                    if (this.plugin.settings.showVideoThumbnails) {
+                        // 顯示影片縮圖
+                        const video = imageArea.createEl('video');
+                        video.src = this.app.vault.getResourcePath(file);
+                    } else {
+                        // 顯示播放圖示
+                        const videoThumb = imageArea.createDiv('ge-video-thumbnail');
+                        setIcon(videoThumb, 'play-circle');
+                    }
+                    imageArea.setAttribute('data-loaded', 'true');
+                } else if (file.extension === 'md') {
+                    // Markdown 檔案尋找內部圖片
+                    if (imageUrl) {
+                        const img = imageArea.createEl('img');
+                        img.referrerPolicy = 'no-referrer';
+                        img.src = imageUrl;
+                        img.draggable = false;
+                        imageArea.setAttribute('data-loaded', 'true');
+                    } else {
+                        // 如果沒有圖片，移除圖片區域
+                        imageArea.remove();
+                    }
+                } else if (file.extension.toLowerCase() === 'zip') {
+                    const zipImgUrl = await getFirstImageFromZip(this.app, file);
+                    if (fileEl.dataset.previewLoadVersion !== loadVersion) return;
+                    if (zipImgUrl) {
+                        const img = imageArea.createEl('img');
+                        img.src = zipImgUrl;
+                        img.draggable = false;
+                        imageArea.setAttribute('data-loaded', 'true');
+                    } else {
+                        imageArea.remove();
+                    }
+                } else {
+                    // 其他檔案類型，移除圖片區域
+                    imageArea.remove();
+                }
+            }
         }
     }
 

@@ -9,6 +9,7 @@ export class FileWatcher {
     private gridView: GridView;
     private app: App;
     private renderTimer: number | null = null; // 用於去抖動 render()
+    private cardRefreshTimers: Map<string, number> = new Map(); // 用於去抖動單張卡片預覽刷新
 
     constructor(plugin: GridExplorerPlugin, gridView: GridView) {
         this.plugin = plugin;
@@ -23,22 +24,48 @@ export class FileWatcher {
         }
     
         //編輯檔案
-        this.plugin.registerEvent(
+        this.gridView.registerEvent(
             this.app.vault.on('modify', (file) => {
-                if (file instanceof TFile) {
-                    if (this.gridView.sourceMode === 'recent-files') {
-                        const isDocAllowed = isDocumentFile(file) && this.gridView.includeMedia !== 'media-only';
-                        const isMediaAllowed = isMediaFile(file) && !!this.gridView.includeMedia;
-                        if (isDocAllowed || isMediaAllowed) {
-                            this.scheduleRender(5000);
-                        }
+                if (!(file instanceof TFile)) return;
+
+                const mode = this.gridView.sourceMode;
+
+                // 最近檔案模式：檔案修改會改變排序，需要重新渲染
+                if (mode === 'recent-files') {
+                    const isDocAllowed = isDocumentFile(file) && this.gridView.includeMedia !== 'media-only';
+                    const isMediaAllowed = isMediaFile(file) && !!this.gridView.includeMedia;
+                    if (isDocAllowed || isMediaAllowed) {
+                        this.scheduleRender(5000);
                     }
+                    return;
                 }
+
+                // 搜尋、連結、任務與自訂模式的結果集會隨檔案內容改變，需要重新渲染
+                if (this.gridView.searchQuery !== '' ||
+                    mode === 'search' || mode === 'backlinks' || mode === 'outgoinglinks' ||
+                    mode === 'tasks' || mode.startsWith('custom-')) {
+                    this.scheduleRender();
+                    return;
+                }
+
+                // 其他模式（資料夾、所有檔案、書籤、隨機筆記等）
+                if (!this.gridView.gridItems.some(item => item.dataset.filePath === file.path)) return;
+
+                const sortType = this.gridView.sortType;
+                const isDateSort = sortType.startsWith('mtime-') || sortType.startsWith('ctime-');
+                if ((mode === 'folder' || mode === 'all-files') && isDateSort) {
+                    // 修改時間會影響日期排序，需要重新渲染以更新卡片順序
+                    this.scheduleRender(500, true);
+                    return;
+                }
+
+                // 只刷新該檔案卡片的預覽
+                this.scheduleCardRefresh(file.path);
             })
         );
 
         //新增檔案
-        this.plugin.registerEvent(
+        this.gridView.registerEvent(
             this.app.vault.on('create', (file) => {
                 if (file instanceof TFile) {
                     if(this.gridView.searchQuery && !this.gridView.searchCurrentLocationOnly) {
@@ -72,7 +99,7 @@ export class FileWatcher {
         );
     
         //刪除檔案
-        this.plugin.registerEvent(
+        this.gridView.registerEvent(
             this.app.vault.on('delete', (file) => {
                 if (file instanceof TFile) {
                     // 如果有 GridView 實例
@@ -107,7 +134,7 @@ export class FileWatcher {
         );
     
         //更名及檔案移動
-        this.plugin.registerEvent(
+        this.gridView.registerEvent(
             this.app.vault.on('rename', (file, oldPath) => {
                 if (file instanceof TFile) {
                     // 如果重命名的檔案是目前正在預覽的檔案，需要更新預覽標題與內容
@@ -170,7 +197,7 @@ export class FileWatcher {
         // 處理書籤變更
         const bookmarks = this.app.internalPlugins.plugins.bookmarks;
         if (bookmarks?.instance) {
-            this.plugin.registerEvent(
+            this.gridView.registerEvent(
                 bookmarks.instance.on('changed', () => {
                     if (this.gridView.sourceMode === 'bookmarks') {
                         this.scheduleRender();
@@ -180,7 +207,7 @@ export class FileWatcher {
         }
 
         // 監聽當前開啟的檔案變更，讀取反向連結
-        this.plugin.registerEvent(
+        this.gridView.registerEvent(
             this.app.workspace.on('file-open', (file) => {
                 if (this.gridView.searchQuery !== '') return;
                 const sourceMode = this.gridView.sourceMode;
@@ -214,7 +241,7 @@ export class FileWatcher {
         );
 
         // 監聽 active-leaf-change 來處理切回 GridView 或其他檢視的狀況
-        this.plugin.registerEvent(
+        this.gridView.registerEvent(
             this.app.workspace.on('active-leaf-change', (leaf) => {
                 if (!leaf || !leaf.view) return;
                 const view = leaf.view;
@@ -254,7 +281,7 @@ export class FileWatcher {
 
         // 監聽其他 GridView 在網格內預覽筆記的事件（GridPreviewManager.showNoteInGrid/hideNoteInGrid）
         // 讓側邊欄的反向連結/外部連結模式能跟著預覽的筆記更新，行為與內建反向連結面板一致
-        this.plugin.registerEvent(
+        this.gridView.registerEvent(
             (this.app.workspace as unknown as {
                 on(name: 'ge-preview-file-change', callback: (file: TFile | null, sourceView: unknown) => void): import('obsidian').EventRef
             }).on('ge-preview-file-change', (file, sourceView) => {
@@ -288,8 +315,30 @@ export class FileWatcher {
         }
     }
 
+    public dispose(): void {
+        if (this.renderTimer !== null) {
+            window.clearTimeout(this.renderTimer);
+            this.renderTimer = null;
+        }
+        this.cardRefreshTimers.forEach(timer => window.clearTimeout(timer));
+        this.cardRefreshTimers.clear();
+    }
+
+    // 針對單一檔案的卡片預覽做去抖動刷新
+    private scheduleCardRefresh(filePath: string, delay: number = 300): void {
+        const existingTimer = this.cardRefreshTimers.get(filePath);
+        if (existingTimer !== undefined) {
+            window.clearTimeout(existingTimer);
+        }
+        const timer = window.setTimeout((): void => {
+            this.cardRefreshTimers.delete(filePath);
+            this.gridView.refreshCardPreview(filePath);
+        }, delay);
+        this.cardRefreshTimers.set(filePath, timer);
+    }
+
     // 以 200ms 去抖動的方式排程 render，避免短時間內大量重繪
-    private scheduleRender = (delay: number = 200): void => {
+    private scheduleRender = (delay: number = 200, preserveScroll: boolean = false): void => {
         // 若分頁被釘選或正在顯示筆記/ZIP，暫停重新渲染，但標記為待更新
         if ((this.gridView.isPinned() && this.gridView.sourceMode === 'backlinks') || 
             this.gridView.isShowingNote || this.gridView.isShowingZip) {
@@ -304,7 +353,7 @@ export class FileWatcher {
         }
         // 200ms 延遲，可視需求調整
         this.renderTimer = window.setTimeout((): void => {
-            void this.gridView.render();
+            void this.gridView.render(preserveScroll);
             this.renderTimer = null;
         }, delay);
     }
